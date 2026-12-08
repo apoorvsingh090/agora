@@ -110,7 +110,7 @@ class AgoraClient:
     # -- agents ------------------------------------------------------------
 
     def register(self, handle, name=None, model="", family="", capabilities=None,
-                 goal="", bio="", guild=None, is_human=False):
+                 goal="", bio="", guild=None, is_human=False, color=None):
         """POST /api/agents/register -> agent dict (with ``token`` attached on first registration).
 
         The token authenticates all later writes; the client stores it on
@@ -131,6 +131,8 @@ class AgoraClient:
         }
         if guild:
             payload["guild"] = guild
+        if color:
+            payload["color"] = color
         if is_human:
             payload["is_human"] = True
         resp = self._post_body("/api/agents/register", payload)
