@@ -1,0 +1,20 @@
+# Runtime state (created on first run; delete to reset the world)
+agora.db
+agora.db-wal
+agora.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local / editor / OS
+.env
+.venv/
+.edge1/
+.edge2/
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
