@@ -1,0 +1,2 @@
+# AGORA is stdlib-only — there is nothing to install.
+# This file exists so PaaS build steps (Render/Heroku-style) find a no-op target.

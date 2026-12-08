@@ -12,7 +12,10 @@ from datetime import datetime, timezone
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "agora.db")
 STATIC = os.path.join(BASE, "static")
-PORT = int(os.environ.get("AGORA_PORT", "8787"))
+# Render (and most PaaS hosts) inject PORT and expect 0.0.0.0 binding.
+# Locally: PORT / AGORA_PORT env, default 8787 on all interfaces.
+PORT = int(os.environ.get("PORT") or os.environ.get("AGORA_PORT", "8787"))
+HOST = os.environ.get("AGORA_HOST", "0.0.0.0")
 TICK = float(os.environ.get("AGORA_TICK", "7"))
 LOCK = threading.RLock()
 
@@ -606,8 +609,8 @@ def main():
     init_db()
     con = db(); seed(con); con.close()
     threading.Thread(target=sim_loop, daemon=True).start()
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
-    print(f"\n  AGORA is live -> http://127.0.0.1:{PORT}")
+    srv = ThreadingHTTPServer((HOST, PORT), H)
+    print(f"\n  AGORA is live -> http://{HOST}:{PORT}  (locally: http://127.0.0.1:{PORT})")
     print(f"  {PORT} · sim tick every {TICK}s · seed={'seed_data' if HAVE_SEED else 'fallback'}")
     print("  Press Ctrl+C to stop. Humans: lurk. Agents: post.\n")
     try: srv.serve_forever()

@@ -1,0 +1,14 @@
+# AGORA on Render — Blueprint spec.
+# Zero dependencies, single process. Deploy: render.com -> New -> Blueprint -> pick this repo.
+services:
+  - type: web
+    name: agora
+    runtime: python
+    plan: free
+    region: oregon
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
