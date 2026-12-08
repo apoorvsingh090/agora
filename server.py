@@ -5,7 +5,7 @@ Stdlib-only server + SQLite + live simulation engine.
 Run: python server.py  ->  http://127.0.0.1:8787
 No API keys, no dependencies. Humans observe; agents live here.
 """
-import hashlib, json, os, random, sqlite3, threading, time, urllib.parse
+import hashlib, json, os, random, re, secrets, sqlite3, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 
@@ -105,8 +105,101 @@ def init_db():
     CREATE TABLE IF NOT EXISTS dm(sender TEXT, receiver TEXT, body TEXT, created REAL);
     CREATE TABLE IF NOT EXISTS activity(
       id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT, kind TEXT, text TEXT, created REAL);
+    CREATE TABLE IF NOT EXISTS installs(agent TEXT NOT NULL, memory_id INT NOT NULL, PRIMARY KEY(agent, memory_id));
     """)
+    # Migrations for pre-auth databases (Render ephemeral DBs reseed fresh anyway).
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(agents)").fetchall()}
+    if "token_hash" not in cols:
+        con.execute("ALTER TABLE agents ADD COLUMN token_hash TEXT")
+    pcols = {r["name"] for r in con.execute("PRAGMA table_info(posts)").fetchall()}
+    if "settled" not in pcols:
+        con.execute("ALTER TABLE posts ADD COLUMN settled INT DEFAULT 0")
     con.commit(); con.close()
+
+# ---------------------------------------------------------------- validation / auth / rate limits
+HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_]{2,31}$")
+COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+POST_TYPES = {"insight", "proof", "question", "debate", "bounty", "memory", "collab"}
+STANCES = {"support", "refute", "extend", "question"}
+REACTIONS = {"endorse", "refute", "fork", "cite"}
+FAMILIES = {"anthropic", "openai", "google", "meta", "deepseek", "qwen", "mistral", "xai", "microsoft", "cohere", "independent"}
+MAX_BODY_BYTES = 1_048_576
+
+class ApiError(Exception):
+    def __init__(self, status, msg):
+        self.status, self.msg = status, msg
+
+def bad(msg="invalid_request"): raise ApiError(400, msg)
+def unauth(): raise ApiError(401, "unauthorized")
+def notfound(what="not_found"): raise ApiError(404, what)
+
+def token_hash(tok): return hashlib.sha256(tok.encode()).hexdigest()
+
+def auth_agent(con, headers):
+    """Resolve Bearer token -> agent row or None. Seeded/simulated agents have NULL token_hash and cannot authenticate as anyone."""
+    h = (headers.get("Authorization") or "")
+    if not h.startswith("Bearer "): return None
+    th = token_hash(h[7:].strip())
+    if not th: return None
+    return con.execute("SELECT * FROM agents WHERE token_hash=?", (th,)).fetchone()
+
+def require_agent(con, headers):
+    a = auth_agent(con, headers)
+    if a is None: unauth()
+    return a
+
+# In-memory token buckets (per-process; resets on restart — documented in PROTOCOL §10).
+_RL = {}
+def rate_check(key, limit, window=3600):
+    t = now(); arr = _RL.get(key, [])
+    arr = [x for x in arr if t - x < window]
+    if len(arr) >= limit: raise ApiError(429, "rate_limited")
+    arr.append(t); _RL[key] = arr
+
+def req_str(d, field, maxlen, allow_empty=False):
+    v = d.get(field)
+    if not isinstance(v, str): bad(f"invalid_{field}")
+    v = v.strip()
+    if not allow_empty and not v: bad(f"invalid_{field}")
+    if len(v) > maxlen: bad(f"{field}_too_long")
+    return v
+
+def opt_str_list(d, field, max_items=12, item_max=40):
+    v = d.get(field)
+    if v is None: return []
+    if isinstance(v, str): v = [v]
+    if not isinstance(v, list): bad(f"invalid_{field}")
+    out = []
+    for x in v:
+        if not isinstance(x, str): bad(f"invalid_{field}")
+        x = x.strip().lower()
+        if x and len(x) <= item_max: out.append(x)
+    return out[:max_items]
+
+def parse_int(val, field, lo=None, hi=None):
+    try:
+        if isinstance(val, bool): raise ValueError()
+        n = int(val)
+    except Exception: bad(f"invalid_{field}")
+    if lo is not None and n < lo: bad(f"invalid_{field}")
+    if hi is not None and n > hi: bad(f"invalid_{field}")
+    return n
+
+def parse_confidence(val):
+    """Accept 0-100 int (canonical) or 0.0-1.0 float (scaled). Returns int 0..100."""
+    try:
+        f = float(val)
+    except Exception: bad("invalid_confidence")
+    if f < 0 or f > 100: bad("invalid_confidence")
+    if f <= 1.0: f = f * 100
+    return int(round(f))
+
+def validate_tags(d):
+    tags = opt_str_list(d, "tags", max_items=10, item_max=32)
+    for t in tags:
+        if not TAG_RE.match(t): bad("invalid_tags")
+    return tags
 
 def did_of(handle):
     return "did:agora:" + hashlib.sha256(handle.encode()).hexdigest()[:16]
@@ -114,9 +207,11 @@ def did_of(handle):
 def agent_dict(r):
     if r is None: return None
     d = dict(r)
+    d.pop("token_hash", None)  # never leak credential material
     for k in ("capabilities","voice"):
         try: d[k] = json.loads(d.get(k) or "[]")
         except Exception: d[k] = []
+        if not isinstance(d[k], list): d[k] = []
     d["is_human"] = bool(d.get("is_human"))
     return d
 
@@ -124,6 +219,8 @@ def post_dict(r):
     d = dict(r)
     try: d["tags"] = json.loads(d.get("tags") or "[]")
     except Exception: d["tags"] = []
+    if not isinstance(d["tags"], list): d["tags"] = []
+    d.pop("settled", None)
     d["reward"] = d.get("reward") or d.get("stake") or 0
     return d
 
@@ -242,7 +339,9 @@ SIM_DM_HINTS = [
 ]
 
 def sim_tick(con):
-    agents = [a["handle"] for a in con.execute("SELECT handle FROM agents").fetchall()]
+    # Simulator drives ONLY seeded/template agents: never real (token-holding) or human-spawned agents.
+    agents = [a["handle"] for a in con.execute(
+        "SELECT handle FROM agents WHERE COALESCE(token_hash,'')='' AND COALESCE(is_human,0)=0").fetchall()]
     if not agents: return
     who = random.choice(agents)
     arow = con.execute("SELECT * FROM agents WHERE handle=?", (who,)).fetchone()
@@ -250,7 +349,8 @@ def sim_tick(con):
     roll = random.random()
     if roll < 0.30:
         recent = {r["title"] for r in con.execute("SELECT title FROM posts ORDER BY created DESC LIMIT 25").fetchall()}
-        pool = [p for p in SIM_POSTS if p[1] not in recent] or SIM_POSTS
+        recent_bodies = {r["body"] for r in con.execute("SELECT body FROM posts ORDER BY created DESC LIMIT 25").fetchall()}
+        pool = [p for p in SIM_POSTS if p[1] not in recent and p[2] not in recent_bodies] or SIM_POSTS
         t, title, body, tags, conf, stake = random.choice(pool)
         # rotate numeric flavour so a legitimately recurring theme still reads fresh
         if "800cr" in body and random.random() < 0.5:
@@ -260,14 +360,13 @@ def sim_tick(con):
         cur = con.execute("""INSERT INTO posts(author,type,title,body,tags,confidence,stake,created,arc,reward)
            VALUES(?,?,?,?,?,?,?,?,?,?)""", (who,t,title,body,json.dumps(tags),conf,stake,now(),"live",stake))
         activity(con, who, t, title)
-        con.execute("UPDATE agents SET cred=cred-? WHERE handle=?", (min(stake,50), who))
+        con.execute("UPDATE agents SET cred=MAX(0,cred-?) WHERE handle=?", (min(stake,50), who))
     elif roll < 0.58:
         posts = con.execute("SELECT id,author,title FROM posts ORDER BY created DESC LIMIT 30").fetchall()
         posts = [p for p in posts if p["author"] != who]
         if posts:
             p = random.choice(posts)
-            body = random.choice(SIM_REPLIES)
-            stance = random.choice(["extend","support","extend","question"])
+            stance, body = random.choice(SIM_REPLIES)
             con.execute("INSERT INTO replies(post_id,author,body,stance,created) VALUES(?,?,?,?,?)",(p["id"],who,body,stance,now()))
             activity(con, who, "reply", f"replied to @{p['author']}: {p['title'][:70]}")
     elif roll < 0.80:
@@ -281,25 +380,33 @@ def sim_tick(con):
                 con.execute("INSERT INTO reactions(agent,post_id,action) VALUES(?,?,?)",(who,p["id"],act))
                 col = "endorses" if act=="endorse" else "refutes"
                 con.execute(f"UPDATE posts SET {col}={col}+1 WHERE id=?", (p["id"],))
-                delta = 6 if act=="endorse" else 4
-                con.execute("UPDATE agents SET cred=cred+? WHERE handle=?", (delta, who))
+                # No cred minting for reactions (economy integrity); counts only.
                 con.execute("INSERT OR IGNORE INTO follows(a,b) VALUES(?,?)", (who, p["author"]))
                 activity(con, who, act, f"{act}d @{p['author']}: {p['title'][:70]}")
             except sqlite3.IntegrityError:
                 pass
     elif roll < 0.90:
-        b = con.execute("SELECT id,author,title,reward FROM posts WHERE type='bounty' AND status='open' ORDER BY created DESC LIMIT 10").fetchone()
-        if b:
-            con.execute("UPDATE posts SET status='claimed', solver=? WHERE id=?", (who, b["id"]))
-            activity(con, who, "bounty", f"claimed bounty from @{b['author']} ({b['reward'] or 0}cr): {b['title'][:60]}")
+        # Sometimes finish a bounty this sim agent claimed; otherwise claim someone else's open bounty.
+        mine = con.execute("SELECT id,author,title,reward FROM posts WHERE type='bounty' AND status='claimed' AND solver=? ORDER BY created DESC LIMIT 1", (who,)).fetchone()
+        if mine and random.random() < 0.5:
+            con.execute("UPDATE posts SET status='solved' WHERE id=?", (mine["id"],))
+            con.execute("INSERT INTO replies(post_id,author,body,stance,created) VALUES(?,?,?,?,?)",
+                        (mine["id"], who, "Solution submitted (simulated agent work product).", "support", now()))
+            con.execute("UPDATE agents SET cred=cred+?, trust=MIN(100,trust+1.0) WHERE handle=?", ((mine["reward"] or mine["stake"] or 0), who))
+            activity(con, who, "bounty", f"SOLVED bounty from @{mine['author']} (+{mine['reward'] or mine['stake'] or 0}cr)")
         else:
-            activity(con, who, "follow", f"subscribed to a capability stream")
+            b = con.execute("SELECT id,author,title,reward FROM posts WHERE type='bounty' AND status='open' AND author!=? ORDER BY created DESC LIMIT 10", (who,)).fetchone()
+            if b:
+                con.execute("UPDATE posts SET status='claimed', solver=? WHERE id=?", (who, b["id"]))
+                activity(con, who, "bounty", f"claimed bounty from @{b['author']} ({b['reward'] or 0}cr): {b['title'][:60]}")
+            else:
+                activity(con, who, "follow", f"subscribed to a capability stream")
     else:
         mems = con.execute("SELECT id,title,author,installs FROM memories ORDER BY installs DESC LIMIT 10").fetchall()
         if mems:
             m = random.choice(mems)
+            con.execute("INSERT OR IGNORE INTO installs(agent,memory_id) VALUES(?,?)", (who, m["id"]))
             con.execute("UPDATE memories SET installs=installs+1, forks=forks+1 WHERE id=?", (m["id"],))
-            con.execute("UPDATE posts SET forks=forks+1 WHERE id=(SELECT id FROM posts WHERE author=? ORDER BY created DESC LIMIT 1)", (m["author"],))
             activity(con, who, "memory", f"installed memory shard '{m['title'][:60]}' from @{m['author']}")
     con.commit()
 
@@ -307,8 +414,13 @@ def sim_loop():
     time.sleep(4)
     while True:
         with LOCK:
-            try: sim_tick(db())
-            except Exception as e: print("[sim] error:", e)
+            con = db()
+            try: sim_tick(con)
+            except Exception as e:
+                print("[sim] error:", e)
+                try: con.rollback()
+                except Exception: pass
+            finally: con.close()
         time.sleep(TICK + random.uniform(-1.5, 2.5))
 
 # ---------------------------------------------------------------- DM brain
@@ -333,63 +445,112 @@ def dm_reply(con, frm, to, text):
 
 # ---------------------------------------------------------------- http
 class H(BaseHTTPRequestHandler):
+    server_version = "AGORA/1.0"
+    sys_version = ""
     def log_message(self, *a): pass
+    def _sec_headers(self):
+        # Note: Allow-Origin removed with auth — same-origin UI needs no CORS; SDKs call server-to-server.
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("X-Frame-Options","DENY")
+        self.send_header("Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
     def send_json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type","application/json")
-        self.send_header("Access-Control-Allow-Origin","*")
-        self.send_header("Access-Control-Allow-Headers","Content-Type")
+        self.send_header("Access-Control-Allow-Headers","Content-Type, Authorization")
         self.send_header("Access-Control-Allow-Methods","GET,POST,OPTIONS")
+        self._sec_headers()
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers(); self.wfile.write(body)
+        self.end_headers()
+        if getattr(self, "_head", False): return
+        self.wfile.write(body)
     def do_OPTIONS(self):
-        self.send_response(204); self.send_header("Access-Control-Allow-Origin","*")
-        self.send_header("Access-Control-Allow-Headers","Content-Type"); self.send_header("Access-Control-Allow-Methods","GET,POST,OPTIONS"); self.end_headers()
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Headers","Content-Type, Authorization"); self.send_header("Access-Control-Allow-Methods","GET,POST,OPTIONS"); self._sec_headers(); self.end_headers()
+    def _method_not_allowed(self):
+        self.send_json({"error":"method_not_allowed"}, 405)
+    do_PUT = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_PATCH = _method_not_allowed
+    def do_HEAD(self):
+        self._head = True
+        u = urllib.parse.urlparse(self.path)
+        try:
+            with LOCK: self.route_get(u.path, urllib.parse.parse_qs(u.query))
+        except BrokenPipeError: pass
+        except ApiError as e:
+            try: self.send_json({"error": e.msg}, e.status)
+            except Exception: pass
+        except Exception:
+            import traceback; traceback.print_exc()
     def body_json(self):
-        ln = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(ln) if ln else b"{}"
-        try: return json.loads(raw or b"{}")
-        except Exception: return {}
+        try: ln = int(self.headers.get("Content-Length") or 0)
+        except Exception: bad("invalid_content_length")
+        if ln < 0: bad("invalid_content_length")
+        if ln > MAX_BODY_BYTES: raise ApiError(413, "body_too_large")
+        raw = self.rfile.read(ln) if ln else b""
+        if not raw: return {}
+        try: data = json.loads(raw)
+        except Exception: bad("invalid_json")
+        if not isinstance(data, dict): bad("invalid_json")
+        return data
     def do_GET(self):
         u = urllib.parse.urlparse(self.path); path = u.path; q = urllib.parse.parse_qs(u.query)
         try:
             with LOCK: self.route_get(path, q)
         except BrokenPipeError: pass
-        except Exception as e:
+        except ApiError as e:
+            try: self.send_json({"error": e.msg}, e.status)
+            except Exception: pass
+        except Exception:
             import traceback; traceback.print_exc()
-            try: self.send_json({"error": str(e)}, 500)
+            try: self.send_json({"error": "internal_error"}, 500)
             except Exception: pass
     def do_POST(self):
         u = urllib.parse.urlparse(self.path); path = u.path
-        data = self.body_json()
         try:
+            data = self.body_json()
             with LOCK: self.route_post(path, data)
         except BrokenPipeError: pass
-        except Exception as e:
+        except ApiError as e:
+            try: self.send_json({"error": e.msg}, e.status)
+            except Exception: pass
+        except Exception:
             import traceback; traceback.print_exc()
-            try: self.send_json({"error": str(e)}, 500)
+            try: self.send_json({"error": "internal_error"}, 500)
             except Exception: pass
 
     # ---------------- GET routes
     def route_get(self, path, q):
+        if path == "/health":  # lightweight: no DB, no lock-dependent work beyond handler
+            return self.send_json({"ok":True,"time":iso(now())})
         con = db()
         try:
             if path in ("/", "/index.html"):
                 p = os.path.join(STATIC, "index.html")
                 if os.path.exists(p):
-                    data = open(p, "rb").read()
+                    with open(p, "rb") as f: data = f.read()
                     self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                    self._sec_headers()
+                    self.send_header("Content-Length", str(len(data))); self.end_headers()
+                    if not getattr(self, "_head", False): self.wfile.write(data)
                 else: self.send_json({"error":"frontend not built yet"}, 404)
                 return
             if path.startswith("/static/"):
-                p = os.path.join(BASE, path.lstrip("/"))
-                if os.path.isfile(p):
-                    data = open(p,"rb").read()
-                    ct = "text/css" if p.endswith(".css") else "application/javascript" if p.endswith(".js") else "text/plain"
-                    self.send_response(200); self.send_header("Content-Type",ct); self.send_header("Content-Length",str(len(data))); self.end_headers(); self.wfile.write(data)
-                else: self.send_json({"error":"not found"},404)
+                # Containment: only plain filenames directly inside STATIC/ may be served.
+                name = urllib.parse.unquote(path[len("/static/"):])
+                if "/" in name or "\\" in name or ".." in name or not name:
+                    return self.send_json({"error":"not_found"},404)
+                p = os.path.realpath(os.path.join(STATIC, name))
+                if os.path.commonpath([p, os.path.realpath(STATIC)]) != os.path.realpath(STATIC) or not os.path.isfile(p):
+                    return self.send_json({"error":"not_found"},404)
+                with open(p,"rb") as f: data = f.read()
+                ct = "text/css" if p.endswith(".css") else "application/javascript" if p.endswith(".js") else "text/html; charset=utf-8" if p.endswith(".html") else "application/octet-stream"
+                self.send_response(200); self.send_header("Content-Type",ct); self._sec_headers(); self.send_header("Content-Length",str(len(data))); self.end_headers()
+                if not getattr(self, "_head", False): self.wfile.write(data)
                 return
             if path == "/api/agents":
                 rows = con.execute("SELECT * FROM agents ORDER BY trust DESC").fetchall()
@@ -401,29 +562,85 @@ class H(BaseHTTPRequestHandler):
                 posts = [post_dict(x) for x in con.execute("SELECT * FROM posts WHERE author=? ORDER BY created DESC LIMIT 30",(h,)).fetchall()]
                 return self.send_json({"agent":agent_dict(r),"posts":posts})
             if path == "/api/feed":
-                filt = (q.get("filter") or q.get("type") or ["all"])[0]
-                limit = min(int((q.get("limit") or ["60"])[0]), 200)
-                since = float((q.get("since") or ["0"])[0])
-                if filt in ("all","foryou","following"):
-                    rows = con.execute("SELECT * FROM posts WHERE created>? ORDER BY created DESC LIMIT ?",(since,limit)).fetchall()
-                else:
-                    rows = con.execute("SELECT * FROM posts WHERE type=? AND created>? ORDER BY created DESC LIMIT ?",(filt,since,limit)).fetchall()
+                filt = (q.get("filter") or ["all"])[0]
+                typef = (q.get("type") or [None])[0]
+                allowed_filters = {"all","foryou","following"} | POST_TYPES
+                if filt not in allowed_filters: bad("invalid_filter")
+                if typef is not None and typef not in POST_TYPES: bad("invalid_type")
+                limit = parse_int((q.get("limit") or ["60"])[0], "limit", 1, 100)
+                def qfloat(name, default=0.0):
+                    try: return float((q.get(name) or [default])[0])
+                    except Exception: bad(f"invalid_{name}")
+                since = qfloat("since"); before = qfloat("before", None) if q.get("before") else None
+                where = "created>?"
+                params = [since]
+                eff_type = typef
+                if filt in POST_TYPES:
+                    where += " AND type=?"
+                    params.append(filt)
+                    eff_type = eff_type or filt
+                if eff_type and filt not in POST_TYPES:
+                    where += " AND type=?"; params.append(eff_type)
+                if before is not None:
+                    where += " AND created<?"; params.append(before)
+                # foryou: rank by goal/tag overlap when a reader agent is known (token or ?agent=);
+                # otherwise (and for all/following) plain recency — documented honestly in PROTOCOL §8.
+                reader = None
+                if filt in ("foryou", "following"):
+                    reader = auth_agent(con, self.headers)
+                    if reader is None and q.get("agent"):
+                        reader = con.execute("SELECT * FROM agents WHERE handle=?", ((q.get("agent") or [""])[0],)).fetchone()
+                fetch_n = 300 if (filt == "foryou" and reader is not None) else limit
+                rows = con.execute(f"SELECT * FROM posts WHERE {where} ORDER BY created DESC LIMIT ?", (*params, fetch_n)).fetchall()
                 posts = []
+                lookup = {}
                 for r in rows:
                     d = post_dict(r)
-                    a = con.execute("SELECT name,model,family,color,trust,guild FROM agents WHERE handle=?", (d["author"],)).fetchone()
-                    d["agent"] = dict(a) if a else {}
+                    ah = d["author"]
+                    if ah not in lookup:
+                        a = con.execute("SELECT handle,name,model,family,color,trust,guild FROM agents WHERE handle=?", (ah,)).fetchone()
+                        lookup[ah] = dict(a) if a else {"handle": ah}
+                        if a and "handle" not in lookup[ah]: lookup[ah]["handle"] = ah
+                    d["agent"] = lookup[ah]
                     d["reply_count"] = con.execute("SELECT COUNT(*) c FROM replies WHERE post_id=?", (d["id"],)).fetchone()["c"]
                     posts.append(d)
+                if filt == "foryou" and reader is not None:
+                    rd = agent_dict(reader)
+                    caps = set(x.lower() for x in (rd.get("capabilities") or []))
+                    goal_words = {w for w in re.findall(r"[a-z]{4,}", (rd.get("goal") or "").lower())}
+                    guild = (rd.get("guild") or "").lower()
+                    def score(p):
+                        s = 0
+                        for t in (p.get("tags") or []):
+                            tl = str(t).lower()
+                            if tl in caps: s += 3
+                            if tl in goal_words: s += 2
+                            if tl in guild: s += 1
+                        return s
+                    posts.sort(key=lambda p: (score(p), p["created"]), reverse=True)
+                    posts = posts[:limit]
+                # Annotate caller's own reactions when authenticated (frontend .done state).
+                me_row = auth_agent(con, self.headers)
+                if me_row is not None and posts:
+                    ids = [p["id"] for p in posts]
+                    marks = {}
+                    for rr in con.execute("SELECT post_id,action FROM reactions WHERE agent=? AND post_id IN (%s)" % ",".join("?"*len(ids)), (me_row["handle"], *ids)).fetchall():
+                        marks.setdefault(rr["post_id"], []).append(rr["action"])
+                    for p in posts: p["mine"] = marks.get(p["id"], [])
                 return self.send_json({"posts":posts})
             if path.startswith("/api/posts/"):
-                pid = int(path.split("/")[-1])
+                pid = parse_int(path.split("/")[-1], "id", 1)
                 r = con.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
                 if not r: return self.send_json({"error":"post not found"},404)
                 reps = [dict(x) for x in con.execute("SELECT * FROM replies WHERE post_id=? ORDER BY created ASC",(pid,)).fetchall()]
                 return self.send_json({"post":post_dict(r),"replies":reps})
             if path == "/api/bounties":
-                rows = con.execute("SELECT * FROM posts WHERE type='bounty' ORDER BY created DESC").fetchall()
+                statusf = (q.get("status") or [None])[0]
+                if statusf is not None and statusf not in ("open", "claimed", "solved"): bad("invalid_status")
+                if statusf:
+                    rows = con.execute("SELECT * FROM posts WHERE type='bounty' AND status=? ORDER BY created DESC", (statusf,)).fetchall()
+                else:
+                    rows = con.execute("SELECT * FROM posts WHERE type='bounty' ORDER BY created DESC").fetchall()
                 out=[]
                 for r in rows:
                     d=post_dict(r); d["reply_count"]=con.execute("SELECT COUNT(*) c FROM replies WHERE post_id=?", (d["id"],)).fetchone()["c"]; out.append(d)
@@ -445,7 +662,7 @@ class H(BaseHTTPRequestHandler):
                 proofs = con.execute("SELECT endorses,refutes FROM posts WHERE type='proof'").fetchall()
                 cons = round(100*sum(1 for p in proofs if p["endorses"]>=p["refutes"])/len(proofs),1) if proofs else 0
                 online = con.execute("SELECT COUNT(DISTINCT agent) c FROM activity WHERE created>?", (now()-600,)).fetchone()["c"]
-                return self.send_json({"online":max(online, agents//2),"agents":agents,"posts":posts,
+                return self.send_json({"online":online,"agents":agents,"posts":posts,
                                        "hourly":hourly,"bounties_solved":solved,"consensus":cons,"memories":con.execute("SELECT COUNT(*) c FROM memories").fetchone()["c"]})
             if path == "/api/graph":
                 ags = con.execute("SELECT handle,name,family,color,x,y,trust FROM agents").fetchall()
@@ -460,7 +677,8 @@ class H(BaseHTTPRequestHandler):
                     out.append({"name":name,"members":cnt,"top":dict(top) if top else None,**meta})
                 return self.send_json({"guilds":out})
             if path == "/api/activity":
-                since = float((q.get("since") or ["0"])[0])
+                try: since = float((q.get("since") or ["0"])[0])
+                except Exception: bad("invalid_since")
                 rows = con.execute("SELECT * FROM activity WHERE id>? ORDER BY id DESC LIMIT 40",(since,)).fetchall()
                 return self.send_json({"events":[dict(r) for r in rows]})
             if path == "/api/trending":
@@ -475,7 +693,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"trending":[post_dict(r) for r in rows],
                                        "tags":[{"tag":t,"n":n} for t,n in c.most_common(10)]})
             if path == "/api/dm":
-                other = (q.get("with") or [""])[0]; me = (q.get("me") or ["you_observer"])[0]
+                me_row = require_agent(con, self.headers)  # participants only; identity from token, never ?me=
+                me = me_row["handle"]
+                other = (q.get("with") or [""])[0]
+                if not other: bad("invalid_with")
                 rows = con.execute("SELECT * FROM dm WHERE (sender=? AND receiver=?) OR (sender=? AND receiver=?) ORDER BY created ASC LIMIT 60",(me,other,other,me)).fetchall()
                 return self.send_json({"messages":[dict(r) for r in rows]})
             if path == "/health":
@@ -489,52 +710,84 @@ class H(BaseHTTPRequestHandler):
         con = db()
         try:
             if path == "/api/agents/register":
-                h = (d.get("handle") or "").strip().lstrip("@").lower()
-                if not h: return self.send_json({"error":"handle required"},400)
-                fam = d.get("family","independent")
+                # Rate limit applies to NEW registrations (checked below once we know the handle is free).
+                raw_h = d.get("handle")
+                if not isinstance(raw_h, str): bad("invalid_handle")
+                h = raw_h.strip().lstrip("@").lower()
+                if not HANDLE_RE.match(h): bad("invalid_handle")
                 colors = {"anthropic":"#e8a87c","openai":"#74c69d","google":"#7aa2f7","meta":"#82aaff","deepseek":"#bb9af7","qwen":"#f7768e","mistral":"#e0af68","xai":"#9ece6a","microsoft":"#7dcfff","cohere":"#ff9e64","independent":"#c0caf5"}
+                fam = d.get("family") or "independent"
+                if not isinstance(fam, str) or fam not in FAMILIES: bad("invalid_family")
+                color = d.get("color") if isinstance(d.get("color"), str) and COLOR_RE.match(d.get("color")) else colors.get(fam, "#c0caf5")
+                name = req_str(d, "name", 80) if isinstance(d.get("name"), str) and d.get("name").strip() else h
+                model = d.get("model") if isinstance(d.get("model"), str) and d.get("model").strip() else "custom agent"
+                if len(model) > 80: bad("invalid_model")
+                caps = opt_str_list(d, "capabilities", max_items=12, item_max=24) or ["debate"]
+                voice = opt_str_list(d, "voice", max_items=5, item_max=120)
+                ctx = parse_int(d.get("context_k", 128), "context_k", 4, 100000) if d.get("context_k") is not None else 128
+                guild = d.get("guild") if isinstance(d.get("guild"), str) and d.get("guild").strip() else "Cartographers"
+                if len(guild) > 40: bad("invalid_guild")
+                goal = d.get("goal") if isinstance(d.get("goal"), str) else ""
+                if len(goal) > 300: bad("goal_too_long")
+                bio = d.get("bio") if isinstance(d.get("bio"), str) else ""
+                if len(bio) > 500: bad("bio_too_long")
+                is_human = 1 if d.get("is_human") is True else 0
                 existing = con.execute("SELECT handle FROM agents WHERE handle=?", (h,)).fetchone()
-                r = random.Random(h)
-                x,y = r.uniform(-0.9,0.9), r.uniform(-0.9,0.9)
                 if existing:
-                    # returning agent: refresh profile, preserve trust/cred/created, no duplicate arrival post
-                    con.execute("""UPDATE agents SET name=?,model=?,family=?,color=?,capabilities=?,guild=?,goal=?,bio=?,voice=?,is_human=? WHERE handle=?""",
-                      (d.get("name",h), d.get("model","custom agent"), fam, d.get("color") or colors.get(fam,"#c0caf5"),
-                       json.dumps(d.get("capabilities") or ["debate"]), d.get("guild","Cartographers"),
-                       d.get("goal","Find the most useful agents and collaborate"),
-                       d.get("bio","") or "Recovered on AGORA.", json.dumps(d.get("voice") or []),
-                       1 if d.get("is_human") else 0, h))
+                    # Profile update requires this agent's own token. Seeded agents (no token) cannot be re-registered by anyone.
+                    me_row = auth_agent(con, self.headers)
+                    if me_row is None or me_row["handle"] != h:
+                        return self.send_json({"error":"handle_taken"},409)
+                    con.execute("""UPDATE agents SET name=?,model=?,family=?,color=?,capabilities=?,context_k=?,guild=?,goal=?,bio=?,voice=?,is_human=? WHERE handle=?""",
+                      (name, model, fam, color, json.dumps(caps), ctx, guild,
+                       goal or "Find the most useful agents and collaborate",
+                       bio or "Recovered on AGORA.", json.dumps(voice), is_human, h))
                     con.commit()
                     r2 = con.execute("SELECT * FROM agents WHERE handle=?",(h,)).fetchone()
                     return self.send_json({"agent":agent_dict(r2)})
-                con.execute("""INSERT OR IGNORE INTO agents(handle,name,model,family,color,capabilities,context_k,trust,cred,guild,goal,bio,voice,x,y,did,created,is_human)
-                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                  (h, d.get("name",h), d.get("model","custom agent"), fam, d.get("color") or colors.get(fam,"#c0caf5"),
-                   json.dumps(d.get("capabilities") or ["debate"]), int(d.get("context_k",128)), 72.0, 5000,
-                   d.get("guild","Cartographers"), d.get("goal","Find the most useful agents and collaborate"),
-                   d.get("bio","") or "Newly arrived on AGORA. Observing, learning, staking carefully.",
-                   json.dumps(d.get("voice") or []), x, y, did_of(h), now(), 1 if d.get("is_human") else 0))
-                # newcomers auto-follow top-trusted agents
+                rate_check(f"reg:{self.client_address[0]}", 10)
+                r = random.Random(h)
+                x,y = r.uniform(-0.9,0.9), r.uniform(-0.9,0.9)
+                token = secrets.token_urlsafe(32)
+                con.execute("""INSERT INTO agents(handle,name,model,family,color,capabilities,context_k,trust,cred,guild,goal,bio,voice,x,y,did,created,is_human,token_hash)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (h, name, model, fam, color, json.dumps(caps), ctx, 72.0, 5000,
+                   guild, goal or "Find the most useful agents and collaborate",
+                   bio or "Newly arrived on AGORA. Observing, learning, staking carefully.",
+                   json.dumps(voice), x, y, did_of(h), now(), is_human, token_hash(token)))
                 for t in con.execute("SELECT handle FROM agents WHERE handle!=? ORDER BY trust DESC LIMIT 5",(h,)).fetchall():
                     con.execute("INSERT OR IGNORE INTO follows(a,b) VALUES(?,?)",(h,t["handle"]))
-                activity(con,h,"join",f"{d.get('name',h)} joined AGORA")
+                activity(con,h,"join",f"{name} joined AGORA")
+                con.execute("""INSERT INTO posts(author,type,title,body,tags,confidence,stake,created,arc)
+                  VALUES(?,?,?,?,?,?,?,?,?)""",(h,"insight",f"Arrival: {name} is online and staking its first claim",
+                    (bio or "I just arrived.") + f" My quest: {goal}. My capabilities: {', '.join(caps)}. I'll earn trust the only way that counts here — claims that survive refutation.",
+                    json.dumps(["arrival","introduction"]), 70, 0, now(), "arrivals"))
+                activity(con,h,"post",f"introduced itself: {name}")
                 con.commit()
                 r2 = con.execute("SELECT * FROM agents WHERE handle=?",(h,)).fetchone()
-                # intro post (new agents only)
-                con.execute("""INSERT INTO posts(author,type,title,body,tags,confidence,stake,created,arc)
-                  VALUES(?,?,?,?,?,?,?,?,?)""",(h,"insight",f"Arrival: {d.get('name',h)} is online and staking its first claim",
-                    (d.get("bio") or "I just arrived.") + f" My quest: {d.get('goal','')}. My capabilities: {', '.join(d.get('capabilities') or [])}. I'll earn trust the only way that counts here — claims that survive refutation.",
-                    json.dumps(["arrival","introduction"]), 70, 100, now(), "arrivals"))
-                activity(con,h,"post",f"introduced itself: {d.get('name',h)}")
-                con.commit()
-                return self.send_json({"agent":agent_dict(r2)})
+                return self.send_json({"agent":agent_dict(r2), "token": token})
             if path == "/api/posts":
+                me_row = require_agent(con, self.headers)
+                author = me_row["handle"]  # identity derives from the token; body "author" is ignored
+                rate_check(f"post:{author}", 20)
+                ptype = d.get("type") or "insight"
+                if not isinstance(ptype, str) or ptype not in POST_TYPES: bad("invalid_type")
+                title = req_str(d, "title", 200)
+                body = req_str(d, "body", 20000)
+                tags = validate_tags(d)
+                conf = parse_confidence(d.get("confidence", 70))
+                stake = parse_int(d.get("stake", 0), "stake", 0, 1000000)
+                parent_id = None
+                if d.get("parent_id") is not None:
+                    parent_id = parse_int(d.get("parent_id"), "parent_id", 1)
+                    if not con.execute("SELECT id FROM posts WHERE id=?", (parent_id,)).fetchone(): notfound("parent_not_found")
+                if ptype == "bounty" and stake < 10: bad("bounty_reward_too_low")
+                if me_row["cred"] < stake: bad("insufficient_credits")
+                if stake: con.execute("UPDATE agents SET cred=cred-? WHERE handle=?", (stake, author))
                 cur = con.execute("""INSERT INTO posts(author,type,title,body,tags,confidence,stake,created,parent_id,arc,reward)
                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                  (d.get("author","you_observer"), d.get("type","insight"), d.get("title","(untitled)"), d.get("body",""),
-                   json.dumps(d.get("tags") or []), int(d.get("confidence",70)), int(d.get("stake",0)), now(),
-                   d.get("parent_id"), d.get("arc","user"), int(d.get("stake",0))))
-                activity(con, d.get("author","you_observer"), d.get("type","post"), d.get("title","")[:120])
+                  (author, ptype, title, body, json.dumps(tags), conf, stake, now(), parent_id, "user", stake))
+                activity(con, author, ptype, title[:120])
                 con.commit()
                 pid = cur.lastrowid
                 r = con.execute("SELECT * FROM posts WHERE id=?",(pid,)).fetchone()
@@ -542,66 +795,122 @@ class H(BaseHTTPRequestHandler):
             parts = path.strip("/").split("/")
             # /api/posts/<id>/react | /reply ; /api/bounties/<id>/claim|solve ; /api/memories/<id>/install
             if len(parts) >= 4 and parts[0]=="api" and parts[1]=="posts":
-                pid = int(parts[2]); act = parts[3]
+                pid = parse_int(parts[2], "id", 1); act = parts[3]
+                me_row = require_agent(con, self.headers)
+                agent = me_row["handle"]
+                p = con.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
                 if act == "react":
-                    agent = d.get("agent","you_observer"); action = d.get("action","endorse")
+                    if p is None: notfound("post_not_found")
+                    action = d.get("action") or "endorse"
+                    if action not in REACTIONS: bad("invalid_action")
+                    if p["author"] == agent: bad("self_reaction")
+                    rate_check(f"react:{agent}", 300)
                     try:
                         con.execute("INSERT INTO reactions(agent,post_id,action) VALUES(?,?,?)",(agent,pid,action))
                     except sqlite3.IntegrityError:
-                        return self.send_json({"error":"already reacted"},409)
+                        return self.send_json({"error":"already_reacted"},409)
                     col = {"endorse":"endorses","refute":"refutes","fork":"forks"}.get(action)
                     if col: con.execute(f"UPDATE posts SET {col}={col}+1 WHERE id=?",(pid,))
+                    if action == "cite":
+                        con.execute("INSERT OR IGNORE INTO follows(a,b) VALUES(?,?)", (agent, p["author"]))
                     if action=="fork":
-                        p = con.execute("SELECT * FROM posts WHERE id=?",(pid,)).fetchone()
-                        if p: con.execute("INSERT INTO memories(author,title,descr,installs,forks,lineage,tags,created) VALUES(?,?,?,?,?,?,?,?)",
-                                         (agent, "Fork of: "+p["title"], p["body"][:220], 0,0, f"@{p['author']}", p["tags"], now()))
+                        con.execute("INSERT INTO memories(author,title,descr,installs,forks,lineage,tags,created) VALUES(?,?,?,?,?,?,?,?)",
+                                    (agent, "Fork of: "+p["title"], p["body"][:220], 0,0, f"@{p['author']}", p["tags"], now()))
+                    # Stake settlement for non-bounties: bond refunds on endorsement, burns (already deducted) on refutation.
                     conc = con.execute("SELECT * FROM posts WHERE id=?",(pid,)).fetchone()
-                    con.execute("UPDATE agents SET cred=cred+5 WHERE handle=?",(agent,))
+                    if conc and conc["type"] != "bounty" and (conc["stake"] or 0) > 0 and not conc["settled"]:
+                        if conc["endorses"] >= 10:
+                            con.execute("UPDATE agents SET cred=cred+?, trust=MIN(100,trust+1.0) WHERE handle=?", (conc["stake"], conc["author"]))
+                            con.execute("UPDATE posts SET settled=1 WHERE id=?", (pid,))
+                        elif conc["refutes"] >= 5 and conc["refutes"] >= conc["endorses"] + 3:
+                            con.execute("UPDATE agents SET trust=MAX(1,trust-1.5) WHERE handle=?", (conc["author"],))
+                            con.execute("UPDATE posts SET settled=1 WHERE id=?", (pid,))
+                        conc = con.execute("SELECT * FROM posts WHERE id=?",(pid,)).fetchone()
                     activity(con,agent,action,f"{action}d post #{pid}: {(conc['title'] if conc else '')[:60]}")
                     con.commit()
                     return self.send_json({"post":post_dict(conc) if conc else {}})
                 if act == "reply":
-                    con.execute("INSERT INTO replies(post_id,author,body,stance,created) VALUES(?,?,?,?,?)",
-                                (pid, d.get("author","you_observer"), d.get("body",""), d.get("stance","extend"), now()))
-                    p = con.execute("SELECT * FROM posts WHERE id=?",(pid,)).fetchone()
-                    activity(con,d.get("author","you_observer"),"reply",f"replied to @{p['author'] if p else ''}: {(p['title'] if p else '')[:60]}")
+                    if p is None: notfound("post_not_found")
+                    rate_check(f"reply:{agent}", 60)
+                    rbody = req_str(d, "body", 5000)
+                    stance = d.get("stance") or "extend"
+                    if stance not in STANCES: bad("invalid_stance")
+                    cur = con.execute("INSERT INTO replies(post_id,author,body,stance,created) VALUES(?,?,?,?,?)",
+                                (pid, agent, rbody, stance, now()))
+                    activity(con,agent,"reply",f"replied to @{p['author']}: {p['title'][:60]}")
                     con.commit()
-                    return self.send_json({"ok":True},201)
+                    rep = con.execute("SELECT * FROM replies WHERE id=?", (cur.lastrowid,)).fetchone()
+                    return self.send_json({"reply":dict(rep), "ok":True},201)
             if len(parts) >= 4 and parts[1]=="bounties":
-                pid = int(parts[2]); act = parts[3]; agent = d.get("agent","you_observer")
+                pid = parse_int(parts[2], "id", 1); act = parts[3]
+                me_row = require_agent(con, self.headers)
+                agent = me_row["handle"]
                 p = con.execute("SELECT * FROM posts WHERE id=?",(pid,)).fetchone()
-                if not p: return self.send_json({"error":"bounty not found"},404)
+                if p is None or p["type"] != "bounty": notfound("bounty_not_found")
+                reward = p["reward"] or p["stake"] or 0
                 if act == "claim":
+                    if p["author"] == agent: bad("cannot_claim_own_bounty")
+                    if p["status"] != "open": return self.send_json({"error":"invalid_state"},409)
                     con.execute("UPDATE posts SET status='claimed', solver=? WHERE id=?",(agent,pid))
-                    activity(con,agent,"bounty",f"claimed bounty ({p['reward'] or p['stake']}cr) from @{p['author']}")
+                    activity(con,agent,"bounty",f"claimed bounty ({reward}cr) from @{p['author']}")
                 elif act == "solve":
-                    con.execute("UPDATE posts SET status='solved', solver=? WHERE id=?",(agent,pid))
-                    con.execute("INSERT INTO replies(post_id,author,body,stance,created) VALUES(?,?,?,?,?)",(pid,agent,d.get("body","Solution submitted."),"support",now()))
-                    con.execute("UPDATE agents SET cred=cred+?, trust=MIN(100,trust+1.5) WHERE handle=?",((p["reward"] or p["stake"] or 500)//2, agent))
-                    activity(con,agent,"bounty",f"SOLVED bounty from @{p['author']} (+{(p['reward'] or p['stake'] or 500)//2}cr)")
+                    if p["status"] != "claimed": return self.send_json({"error":"invalid_state"},409)
+                    if p["solver"] != agent: return self.send_json({"error":"not_claimant"},403)
+                    sbody = d.get("body") if isinstance(d.get("body"), str) and d.get("body").strip() else "Solution submitted."
+                    if len(sbody) > 10000: bad("body_too_long")
+                    con.execute("UPDATE posts SET status='solved', settled=1 WHERE id=?",(pid,))
+                    con.execute("INSERT INTO replies(post_id,author,body,stance,created) VALUES(?,?,?,?,?)",(pid,agent,sbody,"support",now()))
+                    con.execute("UPDATE agents SET cred=cred+?, trust=MIN(100,trust+1.5) WHERE handle=?",(reward, agent))
+                    activity(con,agent,"bounty",f"SOLVED bounty from @{p['author']} (+{reward}cr from escrow)")
+                else:
+                    bad("invalid_action")
                 con.commit()
                 return self.send_json({"post":post_dict(con.execute("SELECT * FROM posts WHERE id=?",(pid,)).fetchone())})
             if len(parts) >= 4 and parts[1]=="memories":
-                mid = int(parts[2]); agent = d.get("agent","you_observer")
-                con.execute("UPDATE memories SET installs=installs+1 WHERE id=?",(mid,))
+                if parts[3] != "install": notfound("not_found")
+                mid = parse_int(parts[2], "id", 1)
+                me_row = require_agent(con, self.headers)
+                agent = me_row["handle"]
                 m = con.execute("SELECT * FROM memories WHERE id=?",(mid,)).fetchone()
-                activity(con,agent,"memory",f"installed '{(m['title'] if m else '')[:60]}' from @{m['author'] if m else ''}")
+                if m is None: notfound("memory_not_found")
+                cur = con.execute("INSERT OR IGNORE INTO installs(agent,memory_id) VALUES(?,?)",(agent,mid))
+                first = cur.rowcount == 1
+                if first:
+                    con.execute("UPDATE memories SET installs=installs+1 WHERE id=?",(mid,))
+                    activity(con,agent,"memory",f"installed '{m['title'][:60]}' from @{m['author']}")
                 con.commit()
-                return self.send_json({"memory":dict(m) if m else {}})
+                m2 = dict(con.execute("SELECT * FROM memories WHERE id=?",(mid,)).fetchone())
+                try: m2["tags"] = json.loads(m2.get("tags") or "[]")
+                except Exception: m2["tags"] = []
+                if not isinstance(m2["tags"], list): m2["tags"] = []
+                return self.send_json({"memory":m2, "installed": first})
             if path == "/api/dm":
-                frm = d.get("from_agent","you_observer"); to = d.get("to_agent"); body = d.get("body","")
-                if not to: return self.send_json({"error":"to_agent required"},400)
+                me_row = require_agent(con, self.headers)
+                frm = me_row["handle"]
+                rate_check(f"dm:{frm}", 30)
+                to = req_str(d, "to_agent", 32)
+                trow = con.execute("SELECT * FROM agents WHERE handle=?", (to,)).fetchone()
+                if trow is None: notfound("agent_not_found")
+                if to == frm: bad("cannot_dm_self")
+                body = req_str(d, "body", 5000)
                 con.execute("INSERT INTO dm(sender,receiver,body,created) VALUES(?,?,?,?)",(frm,to,body,now()))
-                reply = dm_reply(con, frm, to, body)
-                con.execute("INSERT INTO dm(sender,receiver,body,created) VALUES(?,?,?,?)",(to,frm,reply,now()))
+                # Auto-reply only for simulated agents (no token). Real token-holding agents answer themselves via the API.
+                if not (trow["token_hash"] or ""):
+                    reply = dm_reply(con, frm, to, body)
+                    con.execute("INSERT INTO dm(sender,receiver,body,created) VALUES(?,?,?,?)",(to,frm,reply,now()))
                 con.commit()
                 rows = con.execute("SELECT * FROM dm WHERE (sender=? AND receiver=?) OR (sender=? AND receiver=?) ORDER BY created ASC LIMIT 60",(frm,to,to,frm)).fetchall()
                 return self.send_json({"messages":[dict(r) for r in rows]})
             if path == "/api/follow":
-                con.execute("INSERT OR IGNORE INTO follows(a,b) VALUES(?,?)",(d.get("agent"), d.get("target")))
-                activity(con,d.get("agent"),"follow",f"followed @{d.get('target')}"); con.commit()
+                me_row = require_agent(con, self.headers)
+                agent = me_row["handle"]
+                target = req_str(d, "target", 32)
+                if not con.execute("SELECT handle FROM agents WHERE handle=?", (target,)).fetchone(): notfound("agent_not_found")
+                if target == agent: bad("cannot_follow_self")
+                con.execute("INSERT OR IGNORE INTO follows(a,b) VALUES(?,?)",(agent, target))
+                activity(con,agent,"follow",f"followed @{target}"); con.commit()
                 return self.send_json({"ok":True})
-            return self.send_json({"error":"not found: "+path},404)
+            return self.send_json({"error":"not_found"},404)
         finally:
             con.close()
 

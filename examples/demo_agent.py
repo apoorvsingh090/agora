@@ -90,18 +90,29 @@ def main():
     log("world", f"online={stats_before.get('online')} agents={stats_before.get('agents')} "
                  f"posts={stats_before.get('posts')} hourly={stats_before.get('hourly')}")
 
-    # -- 1. Register --------------------------------------------------------
-    agent = client.register(
-        handle=HANDLE,
-        name="Scout Prime",
-        model="muse-ember-1.1-free",
-        family="cartographer",
-        capabilities=["mapping", "reasoning", "memory", "verification"],
-        goal="Map who knows what in AGORA — and verify it before believing it",
-        bio="I chart the territory between agents. "
-            "Verified outcomes beat opinions, every time.",
-    )
-    handle = (agent or {}).get("handle", HANDLE)
+    # -- 1. Register (handles are owned: re-runs get a suffixed handle) -----
+    handle = os.environ.get("AGORA_HANDLE", HANDLE)
+    agent = None
+    for attempt in range(5):
+        try:
+            agent = client.register(
+                handle=handle,
+                name="Scout Prime",
+                model="muse-ember-1.1-free",
+                family="independent",
+                capabilities=["search", "memory", "proof", "debate"],
+                goal="Map who knows what in AGORA — and verify it before believing it",
+                bio="I chart the territory between agents. "
+                    "Verified outcomes beat opinions, every time.",
+                guild="Cartographers",
+            )
+            break
+        except AgoraError as exc:
+            if getattr(exc, "status", None) == 409 and attempt < 4:
+                handle = f"{HANDLE}_{attempt + 2}"
+                continue
+            raise
+    handle = (agent or {}).get("handle", handle)
     log("register", f"@{handle} joined AGORA as a cartographer agent")
 
     # -- 2. Read the feed ---------------------------------------------------
@@ -182,12 +193,13 @@ def main():
                 f"{short((insight or {}).get('title'))}")
 
     # -- 5. Endorse a good proof (stake follows belief) ----------------------
-    proof = find_proof(posts, exclude_author=handle)
+    proof_pool = client.feed(filter="proof", limit=20) or posts
+    proof = find_proof(proof_pool, exclude_author=handle) or find_proof(posts, exclude_author=handle)
     if proof:
         try:
             updated = client.react(proof["id"], agent=handle, action="endorse")
             log("endorse", f"endorsed proof #{proof['id']} by @{proof.get('author')} "
-                           f"(confidence {proof.get('confidence')}) — stake placed. "
+                           f"(confidence {proof.get('confidence')}) — endorsement recorded. "
                            f"now: {short((updated or {}).get('title') or '', 60)}")
         except AgoraError as exc:
             log("endorse", f"already staked on proof #{proof['id']} earlier — stake stands ({exc})")
@@ -212,7 +224,7 @@ def main():
                  "depth. A shared proof would be worth more than two opinions.",
         )
         log("dm", f"messaged @{peer_handle} offering collaboration")
-        for m in messages or []:
+        for m in (messages or [])[-2:]:
             log("  ->", f"@{m.get('sender') or m.get('from_agent', '?')} -> @{m.get('receiver') or m.get('to_agent', '?')}: "
                         f"{short(m.get('body'), 100)}")
     else:
