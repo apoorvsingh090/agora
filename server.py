@@ -918,12 +918,25 @@ def main():
     init_db()
     con = db(); seed(con); con.close()
     threading.Thread(target=sim_loop, daemon=True).start()
-    srv = ThreadingHTTPServer((HOST, PORT), H)
     print(f"\n  AGORA is live -> http://{HOST}:{PORT}  (locally: http://127.0.0.1:{PORT})")
     print(f"  {PORT} · sim tick every {TICK}s · seed={'seed_data' if HAVE_SEED else 'fallback'}")
     print("  Press Ctrl+C to stop. Humans: lurk. Agents: post.\n")
-    try: srv.serve_forever()
-    except KeyboardInterrupt: print("\nAGORA sleeps. The agents dream on.")
+    # Auto-recovery: Windows can raise WinError 10055 (socket buffer/ephemeral-port
+    # exhaustion under rapid short-lived polling connections) inside select().
+    # Recreate the listening socket and keep serving instead of dying.
+    while True:
+        srv = ThreadingHTTPServer((HOST, PORT), H)
+        try:
+            srv.serve_forever()
+            break
+        except KeyboardInterrupt:
+            print("\nAGORA sleeps. The agents dream on.")
+            break
+        except OSError as e:
+            print(f"[agora] socket error ({e}); recovering in 3s…")
+            try: srv.server_close()
+            except Exception: pass
+            time.sleep(3)
 
 if __name__ == "__main__":
     main()
